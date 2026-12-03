@@ -1,13 +1,30 @@
 import uuid
 from io import BytesIO
-from pathlib import Path
 from PIL import Image, ImageOps
+import boto3
+from starlette.concurrency import run_in_threadpool
+from config import settings
 
-PROFILE_PICS_DIR = Path("media/profile_pics")
+def _get_s3_client():
+    return boto3.client(
+        "s3",
+        region_name=settings.s3_region,
+        aws_access_key_id=(
+            settings.s3_access_key_id.get_secret_value()
+            if settings.s3_access_key_id
+            else None
+        ),
+        aws_secret_access_key=(
+            settings.s3_secret_access_key.get_secret_value()
+            if settings.s3_secret_access_key
+            else None
+        ),
+        endpoint_url=settings.s3_endpoint_url,
+    )
 
 # Processes an uploaded profile image: fixes orientation, crops/resizes it to
 # a 300x300 JPEG, saves it with a random name and returns that filename.
-def process_profile_image(content: bytes) -> str:
+def process_profile_image(content: bytes) -> tuple[bytes, str]:
     # Open the image from the in-memory bytes; "with" closes it when done
     with Image.open(BytesIO(content)) as original:
         # Fix rotation based on EXIF metadata (e.g. sideways phone photos)
@@ -22,26 +39,35 @@ def process_profile_image(content: bytes) -> str:
 
         # Random unique name to avoid collisions and untrusted user filenames
         filename = f"{uuid.uuid4().hex}.jpg"
-        filepath = PROFILE_PICS_DIR / filename
 
-        # Create the destination folder if it doesn't exist
-        PROFILE_PICS_DIR.mkdir(parents=True, exist_ok=True)
-
+        output = BytesIO()
         # Save as JPEG with good quality and optimized file size
-        img.save(filepath, "JPEG", quality=85, optimize=True)
+        img.save(output, "JPEG", quality=85, optimize=True)
+        output.seek(0)  # Go back to the start of the BytesIO buffer
+        
+    return output.read(), filename
 
-    # Return only the filename (to be stored in the database)
-    return filename
+def _upload_to_s3(file_bytes: bytes, key: str) -> None:
+    s3 = _get_s3_client()
+    s3.upload_fileobj(
+        BytesIO(file_bytes),
+        settings.s3_bucket_name,
+        key,
+        ExtraArgs={"ContentType": "image/jpeg"},
+    )
 
-# Deletes a profile image file from disk given its filename.
-# Does nothing if no filename is given or the file doesn't exist.
-def delete_profile_image(filename: str | None) -> None:
-    # Nothing to delete (e.g. user has no profile picture)
+
+def _delete_from_s3(key: str) -> None:
+    s3 = _get_s3_client()
+    s3.delete_object(Bucket=settings.s3_bucket_name, Key=key)
+
+async def upload_profile_image(file_bytes: bytes, filename: str) -> None:
+    key = f"profile_pics/{filename}"
+    await run_in_threadpool(_upload_to_s3, file_bytes, key)
+
+
+async def delete_profile_image(filename: str | None) -> None:
     if filename is None:
         return
-
-    # Build the full path to the image inside the profile pics folder
-    filepath = PROFILE_PICS_DIR / filename
-    # Only delete if the file actually exists, to avoid errors
-    if filepath.exists():
-        filepath.unlink()
+    key = f"profile_pics/{filename}"
+    await run_in_threadpool(_delete_from_s3, key)
